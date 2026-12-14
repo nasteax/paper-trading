@@ -24,7 +24,7 @@ jobs:
         run: python -m pip install --upgrade pip yfinance "alpaca-py==0.45.0"
 
       - name: Check paper trading rules
-        run: python -m unittest test_paper_rules.py
+        run: python -m unittest test_paper_rules.py test_price_download.py
 
       - name: Run daily options scan
         env:

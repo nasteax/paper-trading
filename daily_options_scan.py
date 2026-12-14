@@ -1,5 +1,8 @@
 import json
 import os
+import sys
+import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -89,20 +92,81 @@ def summarize_price(series):
     }
 
 
-def download_prices(symbols):
+PRICE_RETRY_BACKOFF_SECONDS = 0.5
+
+
+def configure_yf_cache():
+    """One writable timezone cache per process so threaded readers cannot lock a shared db."""
+    cache_dir = tempfile.mkdtemp(prefix="yf-tz-")
+    yf.set_tz_cache_location(cache_dir)
+    return cache_dir
+
+
+def _price_download_kwargs():
+    return {
+        "period": "6mo",
+        "interval": "1d",
+        "auto_adjust": True,
+        "group_by": "ticker",
+        "threads": False,
+        "progress": False,
+    }
+
+
+def _batch_download(symbols):
+    return yf.download(list(symbols), **_price_download_kwargs())
+
+
+def _one_download(symbol):
+    return yf.download(symbol, **_price_download_kwargs())
+
+
+def _short_error(exc):
+    text = f"{type(exc).__name__}: {exc}"
+    return " ".join(text.split())[:200]
+
+
+def download_prices(symbols, download_batch=None, download_one=None, sleep=time.sleep, log=None):
+    """Download closes without yfinance's threaded timezone-cache lock.
+
+    The batch uses threads=False. Any symbol missing from that result is
+    retried alone after a short backoff. Failures are logged, not raised.
+    """
+    if log is None:
+        def log(message):
+            print(message, file=sys.stderr)
+
+    download_batch = download_batch or _batch_download
+    download_one = download_one or _one_download
+    symbols = list(symbols)
+    prices = {symbol: None for symbol in symbols}
+    frame = None
     try:
-        frame = yf.download(
-            list(symbols),
-            period="6mo",
-            interval="1d",
-            auto_adjust=True,
-            group_by="ticker",
-            threads=True,
-            progress=False,
+        frame = download_batch(symbols)
+    except Exception as exc:
+        log(
+            f"Price batch failed ({_short_error(exc)}). "
+            "Retrying each symbol."
         )
-    except Exception:
-        return {symbol: None for symbol in symbols}
-    return {symbol: summarize_price(close_series(frame, symbol)) for symbol in symbols}
+    if frame is not None:
+        for symbol in symbols:
+            prices[symbol] = summarize_price(close_series(frame, symbol))
+
+    missing = [symbol for symbol in symbols if not prices[symbol]]
+    for symbol in missing:
+        sleep(PRICE_RETRY_BACKOFF_SECONDS)
+        log(f"Price retry for {symbol}: missing from the batch download.")
+        try:
+            one = download_one(symbol)
+        except Exception as exc:
+            log(f"Price retry for {symbol} failed: {_short_error(exc)}")
+            continue
+        prices[symbol] = summarize_price(close_series(one, symbol))
+        if prices[symbol]:
+            log(f"Price retry for {symbol} succeeded.")
+        else:
+            log(f"Price retry for {symbol} returned no closes.")
+    return prices
 
 
 def download_headlines(symbols):
@@ -228,6 +292,7 @@ def paper_section():
 
 
 def main():
+    configure_yf_cache()
     _cap_requests(12)
     try:
         prices = download_prices(WATCHLIST)
