@@ -111,9 +111,21 @@ def build_report(results):
     return "\n".join(lines)
 
 
+def _paper_account_section():
+    try:
+        from alpaca_paper import paper_account_section
+    except ImportError:
+        return (
+            "## Paper account\n\n"
+            "Skipped: the Alpaca paper account module could not be loaded. "
+            "The NVDA, SPY, and QQQ scan was not affected.\n"
+        )
+    return paper_account_section()
+
+
 def main():
     results = [scan_ticker(sym) for sym in TICKERS]
-    report = build_report(results)
+    report = build_report(results).rstrip() + "\n\n" + _paper_account_section()
     print(report)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
