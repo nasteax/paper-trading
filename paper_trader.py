@@ -1130,6 +1130,8 @@ def render(state):
 
 
 def main():
+    from option_shortlist import private_output_allowed
+
     try:
         section = render(run_trading())
     except Exception as exc:
@@ -1144,6 +1146,9 @@ def main():
                 ]
             )
         )
+    if not private_output_allowed():
+        print("Paper trader finished. Account, order and quote details are omitted from public runs.")
+        return 0
     print(section)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:

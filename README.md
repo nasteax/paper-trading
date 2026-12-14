@@ -6,9 +6,13 @@ The options watchlist is SPY, QQQ, NVDA, AAPL, MSFT, AMZN, META, GOOGL, TSLA, AM
 
 ## Alpaca paper account
 
-The workflow reads the Alpaca **paper** account and adds a Paper account section to the job summary (equity, cash, buying power, status, open positions).
+Private workflow runs and local runs can display the Alpaca **paper** account summary. Public workflow output omits broker balances, positions, order details, and indicative quotes; this does not change the paper trader’s order rules.
 
 Trading uses `alpaca-py` with `paper=True` and a hard-coded base URL of `https://paper-api.alpaca.markets`. Live trading hosts are refused. Option quotes are read from `https://data.alpaca.markets` and that client cannot submit orders. Credentials are the repository secrets `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET_KEY`. If those secrets are missing or a read fails, the scan still finishes.
+
+## Under-$100 options shortlist
+
+Run `python daily_options_scan.py` locally with the existing Alpaca paper credentials in the environment, or view it in a private workflow run. The read-only shortlist screens SPY, QQQ and NVDA calls and puts 14–45 days out. It shows bid, ask, quote timestamp and worst-case entry cost at the displayed ask plus a $0.65 simulated fee. Quotes are indicative, not executable. Stale, crossed or wide quotes are excluded, and there is no order submission in the shortlist. The existing paper trader runs separately.
 
 ## Paper trader
 

@@ -10,6 +10,7 @@ import requests
 import yfinance as yf
 
 from config import WATCHLIST
+from option_shortlist import private_output_allowed, shortlist_section
 
 SCAN_PATH = "scan_results.json"
 _ORIGINAL_REQUEST = requests.sessions.Session.request
@@ -215,8 +216,7 @@ def build_report(results):
     lines = [
         f"# Daily Options Scan ({now_utc})",
         "",
-        "Prices are one batched download. Option contracts, ATM IV, and orders",
-        "are handled by the paper trader so this scan stays inside the job time limit.",
+        "Stock prices are downloaded in one batch. The options shortlist is read-only.",
         "",
         "| Ticker | Last Close | % Change | SMA5 | SMA20 | 20d RV |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
@@ -301,7 +301,11 @@ def main():
         _restore_requests()
     results = build_rows(WATCHLIST, prices, headlines)
     write_scan_file(results)
-    report = build_report(results).rstrip() + "\n\n" + paper_section()
+    report = build_report(results).rstrip()
+    if private_output_allowed():
+        report += "\n\n" + shortlist_section(results) + "\n\n" + paper_section()
+    else:
+        report += "\n\nBroker account and indicative quotes are omitted from public runs.\n"
     print(report)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
