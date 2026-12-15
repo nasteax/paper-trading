@@ -84,12 +84,16 @@ def summarize_price(series):
     returns = closes.pct_change().dropna().tail(20)
     if len(returns) >= 10:
         realized = float(returns.std() * (252 ** 0.5))
+    momentum_20d = None
+    if len(closes) >= 21 and float(closes.iloc[-21]) != 0:
+        momentum_20d = (last_close / float(closes.iloc[-21])) - 1.0
     return {
         "close": last_close,
         "pct_change": pct_change,
         "sma5": sma5,
         "sma20": sma20,
         "realized_vol": realized,
+        "momentum_20d": momentum_20d,
     }
 
 
@@ -205,6 +209,7 @@ def build_rows(symbols, prices, headlines):
                 "sma5": price.get("sma5"),
                 "sma20": price.get("sma20"),
                 "realized_vol": price.get("realized_vol"),
+                "momentum_20d": price.get("momentum_20d"),
                 "headlines": headlines.get(symbol) or [],
             }
         )
@@ -218,8 +223,8 @@ def build_report(results):
         "",
         "Stock prices are downloaded in one batch. The options shortlist is read-only.",
         "",
-        "| Ticker | Last Close | % Change | SMA5 | SMA20 | 20d RV |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Ticker | Last Close | % Change | SMA5 | SMA20 | 20d mom | 20d RV |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in results:
         close = row["close"]
@@ -227,13 +232,15 @@ def build_report(results):
         sma5 = row["sma5"]
         sma20 = row["sma20"]
         realized = row["realized_vol"]
+        momentum = row.get("momentum_20d")
         lines.append(
-            "| **{symbol}** | {close} | {pct} | {sma5} | {sma20} | {rv} |".format(
+            "| **{symbol}** | {close} | {pct} | {sma5} | {sma20} | {mom} | {rv} |".format(
                 symbol=row["symbol"],
                 close=f"${close:.2f}" if close is not None else "N/A",
                 pct=f"{pct:+.2f}%" if pct is not None else "N/A",
                 sma5=f"${sma5:.2f}" if sma5 is not None else "N/A",
                 sma20=f"${sma20:.2f}" if sma20 is not None else "N/A",
+                mom=f"{momentum * 100:+.1f}%" if momentum is not None else "N/A",
                 rv=f"{realized * 100:.1f}%" if realized is not None else "N/A",
             )
         )
@@ -270,6 +277,7 @@ def write_scan_file(results):
                 "sma5": row["sma5"],
                 "sma20": row["sma20"],
                 "realized_vol": row["realized_vol"],
+                "momentum_20d": row.get("momentum_20d"),
                 "headlines": [
                     {"title": title, "link": link} for title, link in row["headlines"]
                 ],

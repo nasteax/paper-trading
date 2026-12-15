@@ -1,7 +1,7 @@
 """Symbols and risk limits for the daily scan and the paper trader.
 
-Edit WATCHLIST to change what the scan and the options sleeve cover.
-Trend and daily buys stay on TREND_DCA_SYMBOLS.
+Edit WATCHLIST to change the scan, the options sleeve, and the stock sleeves.
+Trend and daily buys use this full list. Options rules are unchanged.
 """
 
 # Scan and options sleeve. Larger names stay on the list; the $100 premium
@@ -50,9 +50,6 @@ WATCHLIST = [
     "JBLU",
 ]
 
-# Trend and daily-buy sleeves. Not the full options watchlist.
-TREND_DCA_SYMBOLS = ["SPY", "QQQ", "NVDA"]
-
 # Option price $1.00 with the standard 100 multiplier. Configurable.
 MAX_PREMIUM_PER_CONTRACT = 100.0
 
@@ -61,7 +58,13 @@ OPTIONS_TRADE_FRACTION = 0.02
 TREND_FRACTION = 0.05
 DCA_DAILY_DOLLARS = 100.0
 DCA_FRACTION = 0.05
-MAX_ORDERS_PER_RUN = 6
+# Room for option exits plus up to 10 trend orders and the daily-buy batch.
+MAX_ORDERS_PER_RUN = 15
+# Top uptrends held or bought on the stock side. $100 / 10 is about $10.
+MAX_STOCK_NAMES = 10
+DCA_MIN_SLICE = 10.0
+# Used only when no watchlist name is in an uptrend today.
+FALLBACK_SYMBOL = "SPY"
 
 MIN_DTE = 14
 MAX_DTE = 35
@@ -99,5 +102,5 @@ IV_CAP = {
 DEFAULT_IV_CAP = 1.25
 IV_TO_REALIZED_MAX = 1.8
 
-if any(symbol not in WATCHLIST for symbol in TREND_DCA_SYMBOLS):
-    raise RuntimeError("TREND_DCA_SYMBOLS must be part of WATCHLIST.")
+if FALLBACK_SYMBOL not in WATCHLIST:
+    raise RuntimeError("FALLBACK_SYMBOL must be part of WATCHLIST.")

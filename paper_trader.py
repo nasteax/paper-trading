@@ -14,6 +14,7 @@ from alpaca.common.enums import Sort
 from alpaca.data.enums import OptionsFeed
 from alpaca.data.requests import OptionSnapshotRequest
 from alpaca.trading.enums import (
+    AssetClass,
     AssetStatus,
     ContractType,
     OrderSide,
@@ -22,6 +23,7 @@ from alpaca.trading.enums import (
     TimeInForce,
 )
 from alpaca.trading.requests import (
+    GetAssetsRequest,
     GetOptionContractsRequest,
     GetOrdersRequest,
     LimitOrderRequest,
@@ -39,13 +41,16 @@ from alpaca_paper import (
 from config import (
     DCA_DAILY_DOLLARS,
     DCA_FRACTION,
+    DCA_MIN_SLICE,
     DEFAULT_IV_CAP,
+    FALLBACK_SYMBOL,
     EXIT_DTE,
     IV_CAP,
     IV_TO_REALIZED_MAX,
     MAX_DTE,
     MAX_ORDERS_PER_RUN,
     MAX_OTM_STEPS,
+    MAX_STOCK_NAMES,
     MAX_PREMIUM_PER_CONTRACT,
     MAX_SPREAD_FRACTION,
     MAX_STRIKE_DISTANCE,
@@ -59,7 +64,6 @@ from config import (
     STOP_LOSS,
     STRONG_SENTIMENT,
     TAKE_PROFIT,
-    TREND_DCA_SYMBOLS,
     TREND_FRACTION,
     WATCHLIST,
 )
@@ -422,6 +426,114 @@ def filled_sleeve_qty(orders, prefix):
     return max(0.0, bought - sold)
 
 
+def _row_numbers(row):
+    source = row or {}
+    return {
+        "close": _float_or_none(source.get("close")),
+        "sma5": _float_or_none(source.get("sma5")),
+        "sma20": _float_or_none(source.get("sma20")),
+        "momentum_20d": _float_or_none(source.get("momentum_20d")),
+    }
+
+
+def is_uptrend(close, sma5, sma20):
+    """Close is above the 20-day average and the 5-day average is too."""
+    if close is None or sma5 is None or sma20 is None:
+        return False
+    return close > sma20 and sma5 > sma20
+
+
+def rank_uptrends(rows_by_symbol, fractionable):
+    """Fractionable names in an uptrend, strongest 20-day momentum first, at most 10."""
+    ranked = []
+    for symbol in fractionable:
+        numbers = _row_numbers(rows_by_symbol.get(symbol))
+        if not is_uptrend(numbers["close"], numbers["sma5"], numbers["sma20"]):
+            continue
+        if numbers["momentum_20d"] is None:
+            continue
+        ranked.append((numbers["momentum_20d"], symbol))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [symbol for _, symbol in ranked[:MAX_STOCK_NAMES]]
+
+
+def split_dollars(symbols, dollars):
+    """Equal slices of at least about DCA_MIN_SLICE, capped at MAX_STOCK_NAMES."""
+    if not symbols or dollars <= 0:
+        return []
+    count = min(len(symbols), MAX_STOCK_NAMES, max(1, int(dollars // DCA_MIN_SLICE)))
+    chosen = list(symbols[:count])
+    cents = int(round(dollars * 100))
+    base, extra = divmod(cents, count)
+    amounts = [(base + (1 if index < extra else 0)) / 100.0 for index in range(count)]
+    return list(zip(chosen, amounts))
+
+
+def daily_buy_plan(ranked_symbols, dollars, fallback_ok):
+    """Split the daily dollars, or buy the fallback when nobody is in an uptrend."""
+    if ranked_symbols:
+        return split_dollars(ranked_symbols, dollars), "uptrends"
+    if fallback_ok and dollars >= 1:
+        return [(FALLBACK_SYMBOL, round(float(dollars), 2))], "fallback"
+    return [], "none"
+
+
+def daily_buy_id_day(client_order_id):
+    text = str(client_order_id or "")
+    if not text.startswith("dca-"):
+        return None
+    tail = text.rsplit("-", 1)[-1]
+    if len(tail) == 8 and tail.isdigit():
+        return tail
+    return None
+
+
+def order_et_day(order):
+    submitted = getattr(order, "submitted_at", None)
+    if submitted is None:
+        return None
+    if submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    return submitted.astimezone(ET).strftime("%Y%m%d")
+
+
+def daily_buys_already_ran(orders, day):
+    """True when this bot already has a filled or open daily buy for this trading day."""
+    for order in orders:
+        client_order_id = order_client_id(order)
+        if not client_order_id.startswith("dca-"):
+            continue
+        if order_is_inactive(order):
+            continue
+        if daily_buy_id_day(client_order_id) == day or order_et_day(order) == day:
+            return True
+    return False
+
+
+def trend_budget_each(equity, names):
+    if equity <= 0 or not names:
+        return {}
+    each = TREND_FRACTION * equity / len(names)
+    return {symbol: each for symbol in names}
+
+
+def symbols_with_trend_shares(orders, positions):
+    found = set()
+    for order in orders:
+        client_order_id = order_client_id(order)
+        if not client_order_id.startswith("tr-"):
+            continue
+        parts = client_order_id.split("-")
+        if len(parts) >= 2 and parts[1]:
+            found.add(parts[1])
+    held = []
+    for symbol in sorted(found):
+        qty = min(filled_sleeve_qty(orders, f"tr-{symbol}-"), long_qty(positions, symbol))
+        if qty > 0:
+            held.append(symbol)
+    return held
+
+
 def dca_book_cost(orders):
     total = 0.0
     for order in orders:
@@ -759,6 +871,175 @@ def place_exits(state, broker, data_client, positions, orders, today, day, stopp
         )
 
 
+def load_fractionable(broker, symbols):
+    assets = broker.get_all_assets(
+        GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
+    )
+    wanted = set(symbols)
+    fractionable = set()
+    for asset in assets or []:
+        symbol = str(getattr(asset, "symbol", ""))
+        if symbol not in wanted:
+            continue
+        if getattr(asset, "fractionable", False) and getattr(asset, "tradable", False):
+            fractionable.add(symbol)
+    return fractionable
+
+
+def _market_order(state, broker, positions, orders, stopped, request, sleeve, symbol, detail, reason):
+    if not state.room():
+        state.add(f"{symbol} {sleeve}: skipped, order cap ({MAX_ORDERS_PER_RUN}) reached.")
+        return False
+    client_order_id = str(getattr(request, "client_order_id", "") or "")
+    if client_order_id and blocking_order(orders, client_order_id):
+        state.add(f"{symbol} {sleeve}: skipped, an order with this id already exists today.")
+        return False
+    if stopped:
+        state.add(
+            f"{symbol} {sleeve}: would {detail}. Not sent because the kill switch is on. {reason}."
+        )
+        return False
+    try:
+        order = submit_order(broker, request, positions)
+    except Exception as exc:
+        state.add(f"{symbol} {sleeve}: skipped, order rejected ({public_error(exc)}).")
+        return False
+    status = plain_value(getattr(order, "status", "")) or "submitted"
+    state.record_order(sleeve, symbol, detail, status, reason)
+    state.add(f"{symbol} {sleeve}: placed {detail}, status {status}. {reason}.")
+    orders.append(order)
+    return True
+
+
+def place_trend_sleeve(state, broker, positions, orders, by_symbol, fractionable, equity, day, stopped):
+    ranked = rank_uptrends(by_symbol, fractionable)
+    budgets = trend_budget_each(equity, ranked)
+    held = symbols_with_trend_shares(orders, positions)
+    if ranked:
+        each = next(iter(budgets.values()))
+        state.add(
+            "Trend book: {names}. Equal weight ${each:,.2f} each "
+            "({pct:.0%} of equity in total).".format(
+                names=", ".join(ranked),
+                each=each,
+                pct=TREND_FRACTION,
+            )
+        )
+    else:
+        state.add("Trend book: no qualifying uptrend.")
+    for symbol in list(dict.fromkeys(list(ranked) + held)):
+        numbers = _row_numbers(by_symbol.get(symbol))
+        close = numbers["close"]
+        sma20 = numbers["sma20"]
+        if close is None or sma20 is None or close <= 0:
+            state.add(f"{symbol} trend: skipped, not enough price history.")
+            continue
+        trend_qty = min(
+            filled_sleeve_qty(orders, f"tr-{symbol}-"),
+            long_qty(positions, symbol),
+        )
+        current_value = trend_qty * close
+        target_value = budgets.get(symbol, 0.0)
+        if symbol in budgets and current_value + 1 < target_value:
+            notional = round(target_value - current_value, 2)
+            reason = "top uptrend, below the equal-weight target"
+            request = MarketOrderRequest(
+                symbol=symbol,
+                notional=notional,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=f"tr-{symbol}-b-{day}"[:48],
+            )
+            _market_order(
+                state, broker, positions, orders, stopped, request,
+                "trend", symbol, f"buy ${notional:,.2f} notional", reason,
+            )
+            continue
+        if symbol in budgets and current_value <= target_value + 1:
+            state.add(f"{symbol} trend: already at the equal-weight target.")
+            continue
+        if current_value < 1:
+            state.add(f"{symbol} trend: no trend shares to sell.")
+            continue
+        sell_value = current_value if symbol not in budgets else current_value - target_value
+        qty = round(min(trend_qty, sell_value / close), 6)
+        if qty * close < 1:
+            state.add(f"{symbol} trend: already at the equal-weight target.")
+            continue
+        if close < sma20:
+            reason = "close is below the 20-day average"
+        elif symbol not in budgets:
+            reason = "outside the top 10 uptrends"
+        else:
+            reason = "trend weight above the equal-weight target"
+        request = MarketOrderRequest(
+            symbol=symbol,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            client_order_id=f"tr-{symbol}-s-{day}"[:48],
+            position_intent=PositionIntent.SELL_TO_CLOSE,
+        )
+        _market_order(
+            state, broker, positions, orders, stopped, request,
+            "trend", symbol, f"sell {qty} shares", reason,
+        )
+
+
+def place_daily_buys(state, broker, positions, orders, by_symbol, fractionable, equity, day, stopped):
+    book = dca_book_cost(orders)
+    dca_cap = DCA_FRACTION * equity
+    dca_room = dca_cap - book
+    state.add(f"Daily-buy book: ${book:,.2f} of ${dca_cap:,.2f} ({DCA_FRACTION:.0%} of equity).")
+    if daily_buys_already_ran(orders, day):
+        state.add("Daily buys: skipped, this bot already has a filled or open daily buy today.")
+        return
+    if dca_room < 1:
+        state.add("Daily buys: skipped, the sleeve has reached 5% of equity.")
+        return
+    spend = min(DCA_DAILY_DOLLARS, dca_room)
+    missing = []
+    blocked = []
+    for symbol in WATCHLIST:
+        if symbol not in fractionable:
+            blocked.append(symbol)
+            continue
+        numbers = _row_numbers(by_symbol.get(symbol))
+        if None in (numbers["close"], numbers["sma5"], numbers["sma20"], numbers["momentum_20d"]):
+            missing.append(symbol)
+    if blocked and fractionable:
+        state.add("Daily buys: skipped non-fractionable names: " + ", ".join(blocked) + ".")
+    elif blocked:
+        state.add("Daily buys: no fractionable symbols confirmed, so new buys are skipped.")
+    if missing:
+        state.add("Daily buys: skipped names without price history: " + ", ".join(missing) + ".")
+    ranked = rank_uptrends(by_symbol, fractionable)
+    plan, kind = daily_buy_plan(ranked, spend, FALLBACK_SYMBOL in fractionable)
+    if not plan:
+        state.add("Daily buys: skipped, no uptrend qualified and SPY is not fractionable.")
+        return
+    if kind == "fallback":
+        state.add(f"Daily buys: no qualifying uptrend; buying {FALLBACK_SYMBOL} with ${spend:,.2f}.")
+    else:
+        detail = ", ".join(f"{symbol} ${amount:,.2f}" for symbol, amount in plan)
+        state.add(f"Daily buys: {detail}.")
+    for symbol, amount in plan:
+        if amount < 1:
+            state.add(f"{symbol} daily buy: skipped, less than $1 left in the sleeve.")
+            continue
+        request = MarketOrderRequest(
+            symbol=symbol,
+            notional=round(amount, 2),
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
+            client_order_id=f"dca-{symbol}-{day}"[:48],
+        )
+        _market_order(
+            state, broker, positions, orders, stopped, request,
+            "daily-buy", symbol, f"buy ${amount:,.2f} notional", "daily buy",
+        )
+
+
 def run_trading():
     state = RunState()
     today = datetime.now(ET).date()
@@ -781,17 +1062,34 @@ def run_trading():
         data_client = PaperOptionDataClient(*creds)
         account = broker.get_account()
         positions = list(broker.get_all_positions() or [])
-        orders = list(
+        history = list(
             broker.get_orders(
                 GetOrdersRequest(
                     status=QueryOrderStatus.ALL,
                     limit=500,
                     after=datetime.now(timezone.utc) - timedelta(days=120),
-                    direction=Sort.ASC,
+                    direction=Sort.DESC,
                 )
             )
             or []
         )
+        today_start = datetime.now(ET).replace(hour=0, minute=0, second=0, microsecond=0)
+        todays = list(
+            broker.get_orders(
+                GetOrdersRequest(
+                    status=QueryOrderStatus.ALL,
+                    limit=100,
+                    after=today_start,
+                    direction=Sort.DESC,
+                )
+            )
+            or []
+        )
+        merged = {}
+        for order in history + todays:
+            key = str(getattr(order, "id", "") or order_client_id(order))
+            merged[key] = order
+        orders = list(merged.values())
     except Exception as exc:
         state.add(f"Skipped: could not read the paper account ({public_error(exc)}). No orders were sent.")
         return state
@@ -968,132 +1266,20 @@ def run_trading():
                 f"{choice['signal_reason']}. Reward per premium dollar {choice['reward']:.3f}."
             )
 
-    trend_budget = TREND_FRACTION * equity / max(len(TREND_DCA_SYMBOLS), 1)
-    for symbol in TREND_DCA_SYMBOLS:
-        row = by_symbol.get(symbol) or {}
-        close = _float_or_none(row.get("close"))
-        sma20 = _float_or_none(row.get("sma20"))
-        if close is None or sma20 is None:
-            state.add(f"{symbol} trend: skipped, not enough price history.")
-            continue
-        trend_qty = min(
-            filled_sleeve_qty(orders, f"tr-{symbol}-"),
-            long_qty(positions, symbol),
+    try:
+        fractionable = load_fractionable(broker, WATCHLIST)
+    except Exception as exc:
+        fractionable = set()
+        state.add(
+            "Fractionable-asset check failed "
+            f"({public_error(exc)}). New stock buys are skipped."
         )
-        above = close > sma20
-        if above:
-            target_gap = trend_budget - trend_qty * close
-            if target_gap < 1:
-                state.add(f"{symbol} trend: already at the sleeve target (close above the 20-day average).")
-                continue
-            if not state.room():
-                state.add(f"{symbol} trend: skipped, order cap ({MAX_ORDERS_PER_RUN}) reached.")
-                continue
-            client_order_id = f"tr-{symbol}-b-{day}"[:48]
-            if blocking_order(orders, client_order_id):
-                state.add(f"{symbol} trend: skipped, a trend buy already exists today.")
-                continue
-            notional = round(target_gap, 2)
-            if stopped:
-                state.add(
-                    f"{symbol} trend: would buy ${notional:,.2f} notional. "
-                    "Not sent because the kill switch is on. Close is above the 20-day average."
-                )
-                continue
-            request = MarketOrderRequest(
-                symbol=symbol,
-                notional=notional,
-                side=OrderSide.BUY,
-                time_in_force=TimeInForce.DAY,
-                client_order_id=client_order_id,
-            )
-            try:
-                order = submit_order(broker, request, positions)
-            except Exception as exc:
-                state.add(f"{symbol} trend: skipped, order rejected ({public_error(exc)}).")
-                continue
-            status = plain_value(getattr(order, "status", "")) or "submitted"
-            detail = f"buy ${notional:,.2f} notional"
-            state.record_order("trend", symbol, detail, status, "close above the 20-day average")
-            state.add(f"{symbol} trend: placed {detail}, status {status}. Close is above the 20-day average.")
-        else:
-            if trend_qty * close < 1:
-                state.add(f"{symbol} trend: no trend shares to sell (close is below the 20-day average).")
-                continue
-            if not state.room():
-                state.add(f"{symbol} trend: skipped, order cap ({MAX_ORDERS_PER_RUN}) reached.")
-                continue
-            client_order_id = f"tr-{symbol}-s-{day}"[:48]
-            if blocking_order(orders, client_order_id):
-                state.add(f"{symbol} trend: skipped, a trend sell already exists today.")
-                continue
-            qty = round(trend_qty, 6)
-            if stopped:
-                state.add(
-                    f"{symbol} trend: would sell {qty} shares. Not sent because the kill switch is on. "
-                    "Close is below the 20-day average."
-                )
-                continue
-            request = MarketOrderRequest(
-                symbol=symbol,
-                qty=qty,
-                side=OrderSide.SELL,
-                time_in_force=TimeInForce.DAY,
-                client_order_id=client_order_id,
-                position_intent=PositionIntent.SELL_TO_CLOSE,
-            )
-            try:
-                order = submit_order(broker, request, positions)
-            except Exception as exc:
-                state.add(f"{symbol} trend: skipped, order rejected ({public_error(exc)}).")
-                continue
-            status = plain_value(getattr(order, "status", "")) or "submitted"
-            detail = f"sell {qty} shares"
-            state.record_order("trend", symbol, detail, status, "close below the 20-day average")
-            state.add(f"{symbol} trend: placed {detail}, status {status}. Close is below the 20-day average.")
-
-    book = dca_book_cost(orders)
-    dca_cap = DCA_FRACTION * equity
-    dca_room = dca_cap - book
-    state.add(f"Daily-buy book: ${book:,.2f} of ${dca_cap:,.2f} ({DCA_FRACTION:.0%} of equity).")
-    if dca_room < 1:
-        state.add("Daily buys: skipped, the sleeve has reached 5% of equity.")
-    else:
-        spend = min(DCA_DAILY_DOLLARS, dca_room)
-        per_symbol = round(spend / len(TREND_DCA_SYMBOLS), 2)
-        for symbol in TREND_DCA_SYMBOLS:
-            if per_symbol < 1:
-                state.add(f"{symbol} daily buy: skipped, less than $1 left in the sleeve.")
-                continue
-            if not state.room():
-                state.add(f"{symbol} daily buy: skipped, order cap ({MAX_ORDERS_PER_RUN}) reached.")
-                continue
-            client_order_id = f"dca-{symbol}-{day}"[:48]
-            if blocking_order(orders, client_order_id):
-                state.add(f"{symbol} daily buy: skipped, a daily buy already exists today.")
-                continue
-            if stopped:
-                state.add(
-                    f"{symbol} daily buy: would buy ${per_symbol:,.2f} notional. "
-                    "Not sent because the kill switch is on."
-                )
-                continue
-            request = MarketOrderRequest(
-                symbol=symbol,
-                notional=per_symbol,
-                side=OrderSide.BUY,
-                time_in_force=TimeInForce.DAY,
-                client_order_id=client_order_id,
-            )
-            try:
-                order = submit_order(broker, request, positions)
-            except Exception as exc:
-                state.add(f"{symbol} daily buy: skipped, order rejected ({public_error(exc)}).")
-                continue
-            status = plain_value(getattr(order, "status", "")) or "submitted"
-            detail = f"buy ${per_symbol:,.2f} notional"
-            state.record_order("daily-buy", symbol, detail, status, "daily buy")
-            state.add(f"{symbol} daily buy: placed {detail}, status {status}.")
+    place_trend_sleeve(
+        state, broker, positions, orders, by_symbol, fractionable, equity, day, stopped,
+    )
+    place_daily_buys(
+        state, broker, positions, orders, by_symbol, fractionable, equity, day, stopped,
+    )
     return state
 
 

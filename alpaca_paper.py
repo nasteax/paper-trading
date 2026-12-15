@@ -22,7 +22,7 @@ DATA_HOST = "data.alpaca.markets"
 ALLOWED_GET_PATHS = frozenset({"/account", "/positions"})
 OCC_SYMBOL = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 BROKER_GET = re.compile(
-    r"^/(account|clock|positions|orders|options/contracts(?:/[A-Za-z0-9]+)?)$"
+    r"^/(account|clock|positions|orders|assets(?:/[A-Za-z0-9.]+)?|options/contracts(?:/[A-Za-z0-9]+)?)$"
 )
 
 

@@ -11,25 +11,35 @@ from alpaca_paper import (
     PaperBroker,
     PaperOptionDataClient,
     PaperTradingClient,
+    _paper_get_path,
     validate_order_payload,
 )
 from config import (
+    FALLBACK_SYMBOL,
     MAX_ORDERS_PER_RUN,
     MAX_PREMIUM_PER_CONTRACT,
-    TREND_DCA_SYMBOLS,
+    MAX_STOCK_NAMES,
+    OPTIONS_RISK_FRACTION,
+    OPTIONS_TRADE_FRACTION,
     WATCHLIST,
 )
 from paper_trader import (
     choose_contract,
     contract_quantity,
+    daily_buy_plan,
+    daily_buys_already_ran,
     dca_book_cost,
     evaluate_contract,
+    is_uptrend,
     iv_skip_reason,
     kill_switch_reason,
     plan_exits,
+    rank_uptrends,
     reward_per_dollar,
     score_signal,
+    split_dollars,
     strike_walk,
+    trend_budget_each,
 )
 
 
@@ -57,9 +67,103 @@ class WatchlistTests(unittest.TestCase):
             "T", "PFE", "NIO", "RIVN", "HOOD", "AAL", "SNAP",
         ):
             self.assertIn(symbol, WATCHLIST)
-        self.assertEqual(TREND_DCA_SYMBOLS, ["SPY", "QQQ", "NVDA"])
+        self.assertEqual(FALLBACK_SYMBOL, "SPY")
+        self.assertIn(FALLBACK_SYMBOL, WATCHLIST)
+        self.assertEqual(MAX_STOCK_NAMES, 10)
+        self.assertGreaterEqual(len(WATCHLIST), 40)
         self.assertEqual(MAX_PREMIUM_PER_CONTRACT, 100.0)
-        self.assertEqual(MAX_ORDERS_PER_RUN, 6)
+        self.assertEqual(OPTIONS_RISK_FRACTION, 0.20)
+        self.assertEqual(OPTIONS_TRADE_FRACTION, 0.02)
+        self.assertEqual(MAX_ORDERS_PER_RUN, 15)
+        self.assertTrue(_paper_get_path("/assets"))
+        self.assertTrue(_paper_get_path("/v2/assets/SPY"))
+
+
+def _price_row(close, sma5, sma20, momentum):
+    return {
+        "close": close,
+        "sma5": sma5,
+        "sma20": sma20,
+        "momentum_20d": momentum,
+    }
+
+
+class StockSleeveTests(unittest.TestCase):
+    def test_uptrend_needs_close_and_fast_average_above_sma20(self):
+        self.assertTrue(is_uptrend(11, 10.5, 10))
+        self.assertFalse(is_uptrend(11, 9.5, 10))
+        self.assertFalse(is_uptrend(9, 10.5, 10))
+        self.assertFalse(is_uptrend(None, 10.5, 10))
+
+    def test_top_ten_by_20_day_momentum(self):
+        rows = {}
+        fractionable = set()
+        for index in range(12):
+            symbol = f"S{index:02d}"
+            rows[symbol] = _price_row(11, 10.5, 10, index / 100)
+            fractionable.add(symbol)
+        rows["DOWN"] = _price_row(9, 9.5, 10, 0.9)
+        rows["NODATA"] = _price_row(None, None, None, None)
+        rows["SKIP"] = _price_row(12, 11, 10, 0.99)
+        fractionable.update({"DOWN", "NODATA"})
+        ranked = rank_uptrends(rows, fractionable)
+        self.assertEqual(ranked[0], "S11")
+        self.assertEqual(len(ranked), 10)
+        self.assertNotIn("S00", ranked)
+        self.assertNotIn("DOWN", ranked)
+        self.assertNotIn("NODATA", ranked)
+        self.assertNotIn("SKIP", ranked)
+
+    def test_daily_buy_split_and_spy_fallback(self):
+        ranked = [f"S{index:02d}" for index in range(12, 0, -1)]
+        plan, kind = daily_buy_plan(ranked, 100, True)
+        self.assertEqual(kind, "uptrends")
+        self.assertEqual(len(plan), 10)
+        self.assertAlmostEqual(sum(amount for _, amount in plan), 100.0)
+        self.assertTrue(all(amount >= 10 for _, amount in plan))
+        three = split_dollars(["F", "T", "BAC"], 100)
+        self.assertEqual(len(three), 3)
+        self.assertAlmostEqual(sum(amount for _, amount in three), 100.0)
+        fallback, kind = daily_buy_plan([], 100, True)
+        self.assertEqual(fallback, [("SPY", 100.0)])
+        self.assertEqual(kind, "fallback")
+        none, kind = daily_buy_plan([], 100, False)
+        self.assertEqual(none, [])
+        self.assertEqual(kind, "none")
+
+    def test_daily_buys_run_once_per_trading_day(self):
+        day = "20261215"
+        filled = SimpleNamespace(
+            client_order_id="dca-SPY-20261215",
+            status="filled",
+            submitted_at=None,
+        )
+        second = SimpleNamespace(
+            client_order_id="dca-QQQ-20261215",
+            status="accepted",
+            submitted_at=None,
+        )
+        self.assertTrue(daily_buys_already_ran([filled, second], day))
+        rejected = SimpleNamespace(
+            client_order_id="dca-SPY-20261215",
+            status="rejected",
+            submitted_at=None,
+        )
+        self.assertFalse(daily_buys_already_ran([rejected], day))
+        yesterday = SimpleNamespace(
+            client_order_id="dca-NVDA-20261214",
+            status="filled",
+            submitted_at=None,
+        )
+        self.assertFalse(daily_buys_already_ran([yesterday], day))
+
+    def test_trend_sleeve_is_five_percent_equal_weight(self):
+        two = trend_budget_each(100_000, ["SPY", "F"])
+        self.assertEqual(two["SPY"], 2_500)
+        self.assertEqual(two["F"], 2_500)
+        ten = trend_budget_each(100_000, [f"S{index}" for index in range(10)])
+        self.assertAlmostEqual(sum(ten.values()), 5_000)
+        self.assertAlmostEqual(ten["S0"], 500)
 
 
 class SignalTests(unittest.TestCase):
